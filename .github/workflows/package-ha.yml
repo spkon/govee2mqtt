@@ -31,6 +31,7 @@ jobs:
       - name: Run the real container against an isolated broker
         run: .ha-package-env/bin/python scripts/test-ha-package.py
       - name: Save tested installation bundle and image
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: ha-govee2mqtt-aarch64

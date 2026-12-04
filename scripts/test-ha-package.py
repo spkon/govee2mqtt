@@ -118,6 +118,15 @@ async def main():
             await availability("offline", seconds=10)
             checks["actual_container_loss_retains_offline_will"] = True
             (OUT / "container-smoke.log").write_text(await docker("logs", first))
+    except BaseException:
+        diagnostic = {}
+        for name in (first, second):
+            diagnostic[name] = {"inspect": await docker("inspect", name, check=False),
+                                "logs": await docker("logs", name, check=False)}
+        diagnostic["broker_client_ids"] = list(broker._sessions) if broker else []
+        (OUT / "container-failure.json").write_text(json.dumps(diagnostic, indent=2) + "\n")
+        print(json.dumps(diagnostic), flush=True)
+        raise
     finally:
         for client in clients:
             await client.disconnect()
