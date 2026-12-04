@@ -1,0 +1,45 @@
+name: HA ARM64 package
+
+on:
+  push:
+    branches:
+      - fix/retained-mqtt-lifecycle
+    paths:
+      - packaging/**
+      - scripts/package-ha.py
+      - scripts/test-ha-package.py
+      - .github/workflows/package-ha.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare isolated packaging dependencies
+        run: |
+          python3 -m venv .ha-package-env
+          .ha-package-env/bin/python -m pip install amqtt==0.12.2
+      - name: Compile and assemble the ARM64 application
+        run: .ha-package-env/bin/python scripts/package-ha.py
+      - name: Run the real container against an isolated broker
+        run: .ha-package-env/bin/python scripts/test-ha-package.py
+      - name: Save tested installation bundle and image
+        uses: actions/upload-artifact@v7
+        with:
+          name: ha-govee2mqtt-aarch64
+          path: |
+            dist-ha/*.zip
+            dist-ha/*.json
+            dist-ha/*.tar.gz
+            dist-ha/SHA256SUMS
+            dist-ha/container-smoke.log
+            dist-ha/dependency-tree.txt
+          if-no-files-found: error
+          retention-days: 30

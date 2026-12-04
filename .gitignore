@@ -1,4 +1,7 @@
 target
+__pycache__/
+dist-ha/
+.ha-package-env/
 .*sw?
 .env
 docker-target

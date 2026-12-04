@@ -1,0 +1,15 @@
+ARG BUILD_FROM=@@BASE@@
+FROM ${BUILD_FROM}
+LABEL io.hass.name="Govee to MQTT Bridge (Startup)" \
+    io.hass.description="Govee bridge with retained discovery and startup recovery" \
+    io.hass.version="@@VERSION@@" io.hass.type="addon" io.hass.arch="aarch64" \
+    org.opencontainers.image.source="https://github.com/spkon/govee2mqtt" \
+    org.opencontainers.image.revision="@@REVISION@@" \
+    org.opencontainers.image.version="@@VERSION@@" org.opencontainers.image.licenses="MIT"
+COPY bin/govee /app/govee
+COPY assets /app/assets
+COPY AmazonRootCA1.pem LICENSE.md /app/
+COPY run.sh /run.sh
+RUN chmod 0755 /run.sh /app/govee
+WORKDIR /app
+CMD ["/run.sh"]
