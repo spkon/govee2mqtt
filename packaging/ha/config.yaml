@@ -1,5 +1,5 @@
 name: Govee to MQTT Bridge (Startup)
-version: "2026.12.04-startup.1"
+version: "2026.12.04-startup.2"
 slug: govee2mqtt_startup
 description: Govee bridge with retained discovery and safe startup recovery
 url: https://github.com/spkon/govee2mqtt/tree/fix/retained-mqtt-lifecycle

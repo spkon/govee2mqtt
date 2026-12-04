@@ -1,5 +1,6 @@
-ARG BUILD_FROM=@@BASE@@
-FROM ${BUILD_FROM}
+# Supervisor may inject BUILD_FROM even when legacy build.yaml is rejected.
+# This glibc binary must always use the exact tested Debian runtime.
+FROM @@BASE@@
 LABEL io.hass.name="Govee to MQTT Bridge (Startup)" \
     io.hass.description="Govee bridge with retained discovery and startup recovery" \
     io.hass.version="@@VERSION@@" io.hass.type="addon" io.hass.arch="aarch64" \

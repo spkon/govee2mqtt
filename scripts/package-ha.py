@@ -61,19 +61,27 @@ def build():
     shutil.copytree(ROOT / "assets", bundle / "assets")
     dockerfile = (source / "Dockerfile.runtime").read_text().replace("@@BASE@@", pinned_base).replace("@@VERSION@@", version).replace("@@REVISION@@", revision)
     (bundle / "Dockerfile").write_text(dockerfile)
-    (bundle / "build.yaml").write_text(yaml.safe_dump({"build_from": {"aarch64": pinned_base}}, sort_keys=False))
+    assert "ARG BUILD_FROM" not in dockerfile and "FROM " + pinned_base in dockerfile
     binary_hash = hashlib.sha256((bundle / "bin/govee").read_bytes()).hexdigest()
     receipt = {"version": version, "revision": revision, "architecture": "aarch64", "platform": "linux/arm64",
         "builder": pinned_rust, "base": pinned_base, "binary_sha256": binary_hash,
-        "boot": "manual", "credentials_included": False, "rust_compilation_on_ha": False}
+        "boot": "manual", "credentials_included": False, "rust_compilation_on_ha": False,
+        "supervisor_build_override_tested": True, "deprecated_build_yaml": False}
     (bundle / "BUILD.json").write_text(json.dumps(receipt, indent=2) + "\n")
     files = sorted(p for p in bundle.rglob("*") if p.is_file())
     hashes = [f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(bundle).as_posix()}" for path in files]
     (bundle / "SHA256SUMS").write_text("\n".join(hashes) + "\n")
     image = "govee2mqtt-ha-startup:" + version
-    subprocess.run(["docker", "build", "--tag", image, str(bundle)], check=True)
+    # Match the Supervisor's fallback build arguments. An injected Alpine base
+    # must not replace the pinned Debian runtime needed by this glibc binary.
+    subprocess.run(["docker", "build", "--tag", image,
+        "--build-arg", "BUILD_FROM=ghcr.io/home-assistant/base:latest",
+        "--build-arg", "BUILD_ARCH=aarch64", "--build-arg", "BUILD_VERSION=" + version,
+        str(bundle)], check=True)
     inspect = json.loads(command("docker", "image", "inspect", image))[0]
     assert inspect["Architecture"] == "arm64" and inspect["Config"]["Labels"]["io.hass.arch"] == "aarch64"
+    assert inspect["Config"]["Labels"]["io.hass.base.name"] == "debian"
+    assert not (bundle / "build.yaml").exists()
     observed = command("docker", "run", "--rm", "--network=none", "--entrypoint", "/app/govee", image, "--version")
     assert version in observed
     receipt.update(image=image, image_id=inspect["Id"], version_output=observed)

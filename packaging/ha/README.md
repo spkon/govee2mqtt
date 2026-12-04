@@ -5,6 +5,12 @@ files tested in CI. Installation only assembles a small container from a pinned
 Home Assistant Debian Bookworm base; it does not compile Rust on the HA host.
 The archive contains no user credentials or household configuration.
 
+The Dockerfile pins its Debian `FROM` image directly. It does not depend on the
+deprecated `build.yaml` format: Supervisor versions can reject digest references
+there and inject an Alpine `BUILD_FROM` fallback. CI passes those same fallback
+arguments and verifies that the installed runtime remains Debian and can execute
+the glibc ARM64 binary before testing the full entrypoint.
+
 The app is an alternative to the upstream bridge, with a separate slug and
 **manual startup**. It preserves the `gv2mqtt` MQTT namespace, discovery IDs and
 option schema. Keep the original app installed for rollback. Never run both
