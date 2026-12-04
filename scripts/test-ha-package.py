@@ -32,9 +32,11 @@ async def main():
     image = receipt["image"]
     suffix = uuid.uuid4().hex[:10]
     network, first, second = (f"gwi-ha-{kind}-{suffix}" for kind in ("network", "first", "second"))
+    supervisor = f"gwi-ha-supervisor-{suffix}"
     clients = []
     broker = None
     checks = {}
+    await docker("pull", "python:3.12-slim-bookworm")
     await docker("network", "create", "--internal", network)
     try:
         info = json.loads(await docker("network", "inspect", network))[0]
@@ -80,7 +82,12 @@ async def main():
             options = {"temperature_scale": "C", "mqtt_host": gateway, "mqtt_port": port,
                        "no_multicast": True, "broadcast_all": False, "global_broadcast": False}
             (data / "options.json").write_text(json.dumps(options))
-            common = ["--mount", f"type=bind,src={data},dst=/data", "--memory", "512m", "--pids-limit", "128"]
+            await docker("run", "--detach", "--name", supervisor, "--network", network, "--network-alias", "supervisor",
+                "--mount", f"type=bind,src={data},dst=/data,readonly",
+                "--mount", f"type=bind,src={ROOT / 'scripts/mock-ha-supervisor.py'},dst=/mock.py,readonly",
+                "python:3.12-slim-bookworm", "python", "/mock.py", "/data/options.json")
+            common = ["--mount", f"type=bind,src={data},dst=/data", "--env", "SUPERVISOR_TOKEN=isolated-test-only",
+                      "--memory", "512m", "--pids-limit", "128"]
             await docker("run", "--detach", "--name", first, "--network", network, *common, image)
             await availability("online")
             observed = await snapshot()
@@ -120,7 +127,7 @@ async def main():
             (OUT / "container-smoke.log").write_text(await docker("logs", first))
     except BaseException:
         diagnostic = {}
-        for name in (first, second):
+        for name in (first, second, supervisor):
             diagnostic[name] = {"inspect": await docker("inspect", name, check=False),
                                 "logs": await docker("logs", name, check=False)}
         diagnostic["broker_client_ids"] = list(broker._sessions) if broker else []
@@ -130,7 +137,7 @@ async def main():
     finally:
         for client in clients:
             await client.disconnect()
-        await docker("rm", "--force", first, second, check=False)
+        await docker("rm", "--force", first, second, supervisor, check=False)
         if broker is not None:
             await broker.shutdown()
         await docker("network", "rm", network, check=False)

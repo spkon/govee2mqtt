@@ -8,6 +8,7 @@ on:
       - packaging/**
       - scripts/package-ha.py
       - scripts/test-ha-package.py
+      - scripts/mock-ha-supervisor.py
       - .github/workflows/package-ha.yml
   workflow_dispatch:
 
