@@ -25,7 +25,9 @@ async def main():
     command = sys.argv[1:] or ["cargo", "test", "--locked", "mqtt_", "--", "--ignored", "--test-threads=1", "--nocapture"]
     try:
         with tempfile.TemporaryDirectory(prefix="govee-mqtt-test-") as cache:
-            env = dict(os.environ, GOVEE_TEST_MQTT_PORT=str(port), GOVEE_CACHE_DIR=cache)
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith(("GOVEE_", "MQTT_"))}
+            env.update(GOVEE_TEST_MQTT_PORT=str(port), GOVEE_CACHE_DIR=cache)
             process = await asyncio.create_subprocess_exec(*command, env=env)
             try:
                 result = await asyncio.wait_for(process.wait(), timeout=180)

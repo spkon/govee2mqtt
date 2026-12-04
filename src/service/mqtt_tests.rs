@@ -395,10 +395,35 @@ impl Drop for Child {
     }
 }
 
+async fn child_ready(child: &mut Child) -> tokio::task::JoinHandle<()> {
+    use std::io::BufRead;
+    let stdout = child.0.stdout.take().unwrap();
+    let (signal, ready) = tokio::sync::oneshot::channel();
+    let drain = tokio::task::spawn_blocking(move || {
+        let mut signal = Some(signal);
+        for line in std::io::BufReader::new(stdout)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if line.contains("WILL_CHILD_READY") {
+                if let Some(signal) = signal.take() {
+                    let _ = signal.send(());
+                }
+            }
+            // Keep draining after readiness: closing stdout here would make the
+            // Linux child fail with SIGPIPE when its test harness prints success.
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), ready)
+        .await
+        .expect("Child MQTT readiness timed out")
+        .expect("Child exited before MQTT readiness");
+    drain
+}
+
 #[tokio::test]
 #[ignore = "requires the isolated loopback broker runner"]
 async fn mqtt_unexpected_process_loss_publishes_retained_offline_will() {
-    use std::io::BufRead;
     use std::process::{Command, Stdio};
     let mut child = Child(
         Command::new(std::env::current_exe().unwrap())
@@ -413,22 +438,14 @@ async fn mqtt_unexpected_process_loss_publishes_retained_offline_will() {
             .spawn()
             .unwrap(),
     );
-    let stdout = child.0.stdout.take().unwrap();
-    let ready = tokio::task::spawn_blocking(move || {
-        std::io::BufReader::new(stdout)
-            .lines()
-            .any(|line| line.is_ok_and(|s| s.contains("WILL_CHILD_READY")))
-    });
-    assert!(tokio::time::timeout(Duration::from_secs(10), ready)
-        .await
-        .unwrap()
-        .unwrap());
+    let drain = child_ready(&mut child).await;
     assert_eq!(
         retained("gv2mqtt/availability").await["gv2mqtt/availability"].payload,
         b"online"
     );
     child.0.kill().unwrap();
     child.0.wait().unwrap();
+    drain.await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if retained("gv2mqtt/availability")
@@ -455,18 +472,21 @@ fn mqtt_will_child() {
         let hass = test_hass_client(connected(true).await, manifest());
         test_announce_online(&hass).await.unwrap();
         let graceful = std::env::var("GOVEE_TEST_GRACEFUL_CHILD").as_deref() == Ok("1");
-        let signal = if graceful {
-            Some(tokio::spawn(shutdown_signal()))
-        } else {
-            None
-        };
-        // Poll the real signal handler before the parent is allowed to send SIGTERM.
-        tokio::task::yield_now().await;
+        let mut signal = Box::pin(shutdown_signal());
+        if graceful {
+            // Poll the actual handler before publishing readiness; yielding to a
+            // spawned task would not guarantee SIGTERM registration on another worker.
+            tokio::select! {
+                biased;
+                result = signal.as_mut() => panic!("Signal handler ended before readiness: {result:?}"),
+                _ = tokio::task::yield_now() => (),
+            }
+        }
         println!("WILL_CHILD_READY");
         use std::io::Write;
         std::io::stdout().flush().unwrap();
-        if let Some(signal) = signal {
-            signal.await.unwrap().unwrap();
+        if graceful {
+            signal.await.unwrap();
             hass.shutdown().await.unwrap();
         } else {
             std::future::pending::<()>().await;
@@ -478,7 +498,6 @@ fn mqtt_will_child() {
 #[tokio::test]
 #[ignore = "requires the isolated loopback broker runner"]
 async fn mqtt_sigterm_graceful_shutdown_publishes_offline_before_exit() {
-    use std::io::BufRead;
     use std::process::{Command, Stdio};
     let mut child = Child(
         Command::new(std::env::current_exe().unwrap())
@@ -494,16 +513,7 @@ async fn mqtt_sigterm_graceful_shutdown_publishes_offline_before_exit() {
             .spawn()
             .unwrap(),
     );
-    let stdout = child.0.stdout.take().unwrap();
-    let ready = tokio::task::spawn_blocking(move || {
-        std::io::BufReader::new(stdout)
-            .lines()
-            .any(|line| line.is_ok_and(|s| s.contains("WILL_CHILD_READY")))
-    });
-    assert!(tokio::time::timeout(Duration::from_secs(10), ready)
-        .await
-        .unwrap()
-        .unwrap());
+    let drain = child_ready(&mut child).await;
     assert!(Command::new("kill")
         .args(["-TERM", &child.0.id().to_string()])
         .status()
@@ -520,6 +530,7 @@ async fn mqtt_sigterm_graceful_shutdown_publishes_offline_before_exit() {
     })
     .await
     .expect("SIGTERM must finish graceful shutdown");
+    drain.await.unwrap();
     assert_eq!(
         retained("gv2mqtt/availability").await["gv2mqtt/availability"].payload,
         b"offline"

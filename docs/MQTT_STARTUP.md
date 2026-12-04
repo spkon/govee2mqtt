@@ -10,6 +10,10 @@ household automations, credentials or Govee control transports.
   QoS 1 messages. A later HA subscription can recover them without waiting for a
   complete registration pass. Commands and action triggers are never retained by
   these publication helpers; only the existing state-topic families are allowed.
+- Publications bound in-flight acknowledgements and keep draining a late ACK
+  after caller timeout/cancellation. This avoids an explicit mosquitto-rs
+  disconnect caused by dropping its ACK receiver. This helper never sends or
+  retries a device command.
 - The offline last will is also retained. A fresh/reconnected bridge announces
   offline until registration and initial state publication complete. SIGTERM,
   Ctrl+C and HTTP-service exit attempt a final acknowledged offline publication.
@@ -60,8 +64,11 @@ The runner binds a temporary broker only to `127.0.0.1`, chooses a free port, us
 a temporary cache and terminates the broker afterwards. The Rust tests connect
 only to that loopback endpoint. They exercise late/repeated HA subscriptions,
 retained states/configs, non-retained commands, graceful/unclean offline,
-ownership across process reconstruction, partial enumeration and cold unknown
-states. They do not use Govee credentials, LAN discovery or physical devices.
+ownership across process reconstruction, partial enumeration, cold unknown
+states, delayed acknowledgements and a real TCP loss/reconnect. Linux also tests
+the actual SIGTERM handler followed by acknowledged offline and successful exit.
+The runner excludes inherited Govee/MQTT credentials from the child environment.
+Tests do not use Govee credentials, LAN discovery or physical devices.
 
 ## Deployment boundary
 
