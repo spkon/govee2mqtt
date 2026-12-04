@@ -1,0 +1,2 @@
+# Golden snapshots must match the serializer's line endings on every platform.
+*.snap text eol=lf

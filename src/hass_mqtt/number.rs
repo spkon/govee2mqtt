@@ -34,7 +34,7 @@ impl NumberConfig {
 
     pub async fn notify_state(&self, client: &HassClient, value: &str) -> anyhow::Result<()> {
         client
-            .publish(
+            .publish_state(
                 self.state_topic
                     .as_deref()
                     .ok_or_else(|| anyhow!("number has no state_topic"))?,
@@ -140,7 +140,7 @@ impl EntityInstance for WorkModeNumber {
 
                     if let Some(value) = cap.state.pointer("/value/modeValue") {
                         if let Some(n) = value.as_i64() {
-                            client.publish(state_topic, n.to_string()).await?;
+                            client.publish_state(state_topic, n.to_string()).await?;
                             return Ok(());
                         }
                     }
@@ -151,7 +151,7 @@ impl EntityInstance for WorkModeNumber {
         if let Some(work_mode) = self.work_mode.as_i64() {
             // FIXME: assuming humidifier, rename that field?
             if let Some(n) = device.humidifier_param_by_mode.get(&(work_mode as u8)) {
-                client.publish(state_topic, n.to_string()).await?;
+                client.publish_state(state_topic, n.to_string()).await?;
                 return Ok(());
             }
         }

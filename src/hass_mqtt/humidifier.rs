@@ -180,20 +180,22 @@ impl EntityInstance for Humidifier {
             Some(device_state) => {
                 let is_on = device_state.on;
                 client
-                    .publish(
+                    .publish_state(
                         &self.humidifier.state_topic,
                         if is_on { "ON" } else { "OFF" },
                     )
                     .await?;
             }
             None => {
-                client.publish(&self.humidifier.state_topic, "OFF").await?;
+                client
+                    .publish_state(&self.humidifier.state_topic, "OFF")
+                    .await?;
             }
         }
 
         if let Some(humidity) = device.target_humidity_percent {
             client
-                .publish(
+                .publish_state(
                     &self.humidifier.target_humidity_state_topic,
                     humidity.to_string(),
                 )
@@ -209,7 +211,7 @@ impl EntityInstance for Humidifier {
                 .await
                 .set_target_humidity(guessed_value);
             client
-                .publish(
+                .publish_state(
                     &self.humidifier.target_humidity_state_topic,
                     guessed_value.to_string(),
                 )
@@ -221,7 +223,7 @@ impl EntityInstance for Humidifier {
                 let mode_value_json = json!(mode_value);
                 if let Some(mode) = work_mode.mode_for_value(&mode_value_json) {
                     client
-                        .publish(&self.humidifier.mode_state_topic, mode.name.to_string())
+                        .publish_state(&self.humidifier.mode_state_topic, mode.name.to_string())
                         .await?;
                 }
             }
@@ -232,7 +234,7 @@ impl EntityInstance for Humidifier {
                 if let Some(mode_num) = cap.state.pointer("/value/workMode") {
                     if let Some(mode) = work_modes.mode_for_value(mode_num) {
                         return client
-                            .publish(&self.humidifier.mode_state_topic, mode.name.to_string())
+                            .publish_state(&self.humidifier.mode_state_topic, mode.name.to_string())
                             .await;
                     }
                 }

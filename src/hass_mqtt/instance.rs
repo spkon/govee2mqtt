@@ -19,20 +19,19 @@ pub async fn publish_entity_config<T: Serialize>(
     base: &EntityConfig,
     config: &T,
 ) -> anyhow::Result<()> {
-    // TODO: remember all published topics for future GC
-
     let disco = state.get_hass_disco_prefix().await;
     let topic = format!(
         "{disco}/{integration}/{unique_id}/config",
         unique_id = base.unique_id
     );
 
-    client.publish_obj(topic, config).await
+    client.stage_config(topic, config)
 }
 
 #[derive(Default, Clone)]
 pub struct EntityList {
     entities: Vec<Arc<dyn EntityInstance + Send + Sync + 'static>>,
+    incomplete: bool,
 }
 
 impl EntityList {
@@ -48,18 +47,23 @@ impl EntityList {
         self.entities.len()
     }
 
+    pub fn mark_incomplete(&mut self) {
+        self.incomplete = true;
+    }
+
+    pub fn is_complete(&self) -> bool {
+        !self.incomplete
+    }
+
     pub async fn publish_config(
         &self,
         state: &StateHandle,
         client: &HassClient,
     ) -> anyhow::Result<()> {
-        // Allow HASS time to process each entity before registering the next
-        let delay = tokio::time::Duration::from_millis(100);
         for e in &self.entities {
             e.publish_config(state, client)
                 .await
                 .context("EntityList::publish_config")?;
-            tokio::time::sleep(delay).await;
         }
         Ok(())
     }

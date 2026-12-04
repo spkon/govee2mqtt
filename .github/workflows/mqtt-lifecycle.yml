@@ -1,0 +1,35 @@
+name: MQTT lifecycle
+
+on:
+  push:
+    branches:
+      - fix/retained-mqtt-lifecycle
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Build the Linux service
+        run: cargo build --locked
+      - name: Run existing and ownership unit tests
+        run: cargo test --locked
+      - name: Prepare the loopback-only broker
+        run: |
+          python3 -m venv .mqtt-test-env
+          .mqtt-test-env/bin/python -m pip install amqtt==0.12.2
+      - name: Exercise retained state, failures and lifecycle
+        run: .mqtt-test-env/bin/python scripts/test-mqtt-lifecycle.py

@@ -97,7 +97,7 @@ impl EntityInstance for CapabilitySwitch {
         if self.instance_name == "powerSwitch" {
             if let Some(state) = device.device_state() {
                 client
-                    .publish(
+                    .publish_state(
                         &self.switch.state_topic,
                         if state.on { "ON" } else { "OFF" },
                     )
@@ -119,7 +119,7 @@ impl EntityInstance for CapabilitySwitch {
             match cap.state.pointer("/value").and_then(|v| v.as_i64()) {
                 Some(n) => {
                     return client
-                        .publish(&self.switch.state_topic, if n != 0 { "ON" } else { "OFF" })
+                        .publish_state(&self.switch.state_topic, if n != 0 { "ON" } else { "OFF" })
                         .await;
                 }
                 None => {

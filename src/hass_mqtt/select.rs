@@ -78,7 +78,7 @@ impl EntityInstance for WorkModeSelect {
                 let mode_value_json = json!(mode_value);
                 if let Some(mode) = work_mode.mode_for_value(&mode_value_json) {
                     client
-                        .publish(&self.select.state_topic, mode.name.to_string())
+                        .publish_state(&self.select.state_topic, mode.name.to_string())
                         .await?;
                 }
             }
@@ -89,7 +89,7 @@ impl EntityInstance for WorkModeSelect {
                 if let Some(mode_num) = cap.state.pointer("/value/workMode") {
                     if let Some(mode) = work_modes.mode_for_value(mode_num) {
                         return client
-                            .publish(&self.select.state_topic, mode.name.to_string())
+                            .publish_state(&self.select.state_topic, mode.name.to_string())
                             .await;
                     }
                 }
@@ -154,7 +154,7 @@ impl EntityInstance for SceneModeSelect {
 
         if let Some(device_state) = device.device_state() {
             client
-                .publish(
+                .publish_state(
                     &self.select.state_topic,
                     device_state.scene.as_deref().unwrap_or(""),
                 )

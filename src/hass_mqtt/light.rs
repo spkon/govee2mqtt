@@ -109,7 +109,7 @@ impl EntityInstance for DeviceLight {
                 };
 
                 client
-                    .publish_obj(&self.light.state_topic, &light_state)
+                    .publish_state_obj(&self.light.state_topic, &light_state)
                     .await
             }
             None => {
@@ -117,7 +117,7 @@ impl EntityInstance for DeviceLight {
                 // want to prevent attempting to control it though,
                 // as that could cause it to wake up.
                 client
-                    .publish_obj(&self.light.state_topic, &json!({"state":"OFF"}))
+                    .publish_state_obj(&self.light.state_topic, &json!({"state":"OFF"}))
                     .await
             }
         }

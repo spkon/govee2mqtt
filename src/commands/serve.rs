@@ -1,7 +1,7 @@
 use crate::lan_api::Client as LanClient;
 use crate::platform_api::GoveeApiClient;
 use crate::service::device::Device;
-use crate::service::hass::spawn_hass_integration;
+use crate::service::hass::{shutdown_signal, spawn_hass_integration};
 use crate::service::http::run_http_server;
 use crate::service::iot::start_iot_client;
 use crate::service::state::StateHandle;
@@ -352,8 +352,16 @@ impl ServeCommand {
         // start advertising on local mqtt
         spawn_hass_integration(state.clone(), &args.hass_args).await?;
 
-        run_http_server(state.clone(), self.http_port)
-            .await
-            .with_context(|| format!("Starting HTTP service on port {}", self.http_port))
+        let result = tokio::select! {
+            result = run_http_server(state.clone(), self.http_port) => result
+                .with_context(|| format!("Starting HTTP service on port {}", self.http_port)),
+            result = shutdown_signal() => result,
+        };
+        if let Some(hass) = state.get_hass_client().await {
+            if let Err(error) = hass.shutdown().await {
+                log::warn!("Publishing final MQTT offline state: {error:#}");
+            }
+        }
+        result
     }
 }

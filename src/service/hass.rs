@@ -8,6 +8,9 @@ use crate::lan_api::DeviceColor;
 use crate::opt_env_var;
 use crate::platform_api::{from_json, DeviceType};
 use crate::service::device::Device as ServiceDevice;
+use crate::service::retained::{
+    manifest_path, state_topic, Configs, RetainedDiscovery, RetainedPublisher,
+};
 use crate::service::state::StateHandle;
 use crate::temperature::TemperatureScale;
 use anyhow::Context;
@@ -15,10 +18,11 @@ use async_channel::Receiver;
 use mosquitto_rs::router::{MqttRouter, Params, Payload, State};
 use mosquitto_rs::{Client, Event, QoS};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-
-const HASS_REGISTER_DELAY: tokio::time::Duration = tokio::time::Duration::from_secs(15);
+use tokio::sync::Mutex;
 
 #[derive(clap::Parser, Debug)]
 pub struct HassArguments {
@@ -108,64 +112,194 @@ impl HassArguments {
 
 #[derive(Clone)]
 pub struct HassClient {
-    client: Client,
+    publisher: RetainedPublisher,
+    discovery: Arc<Mutex<RetainedDiscovery>>,
+    config_batch: Option<Arc<parking_lot::Mutex<Configs>>>,
+    registration: Arc<Mutex<()>>,
+    requested: Arc<AtomicU64>,
+    completed: Arc<AtomicU64>,
+    stopping: Arc<Mutex<bool>>,
+    reported: Arc<Mutex<BTreeMap<String, Arc<Mutex<bool>>>>>,
 }
 
 impl HassClient {
+    fn new(client: Client, discovery: RetainedDiscovery) -> Self {
+        Self {
+            publisher: RetainedPublisher::new(client),
+            discovery: Arc::new(Mutex::new(discovery)),
+            config_batch: None,
+            registration: Arc::new(Mutex::new(())),
+            requested: Arc::new(AtomicU64::new(0)),
+            completed: Arc::new(AtomicU64::new(0)),
+            stopping: Arc::new(Mutex::new(false)),
+            reported: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
     async fn register_with_hass(&self, state: &StateHandle) -> anyhow::Result<()> {
+        let ticket = self.requested.fetch_add(1, Ordering::SeqCst) + 1;
+        let _registration = self.registration.lock().await;
+        if self.completed.load(Ordering::SeqCst) >= ticket {
+            return Ok(());
+        }
+        if *self.stopping.lock().await {
+            return Ok(());
+        }
+        let generation = self.requested.load(Ordering::SeqCst);
         let entities = enumerate_all_entites(state).await?;
-
-        // Register the configs
-        log::trace!("register_with_hass: register entities");
-        entities.publish_config(state, self).await?;
-
-        // Allow hass extra time to register the entities before
-        // we mark them as available
-        let delay = tokio::time::Duration::from_millis((10 * entities.len()) as u64);
+        let mut staging = self.clone();
+        staging.config_batch = Some(Arc::new(parking_lot::Mutex::new(Configs::new())));
+        entities.publish_config(state, &staging).await?;
+        let configs = staging.config_batch.as_ref().unwrap().lock().clone();
+        // LAN-only discovery has no authoritative inventory of absent devices.
+        let complete = entities.is_complete()
+            && (state.get_platform_client().await.is_some()
+                || state.get_undoc_client().await.is_some());
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            self.discovery
+                .lock()
+                .await
+                .publish(&self.publisher, &configs, complete),
+        )
+        .await
+        .context("MQTT discovery publication timed out")??;
+        entities.notify_state(self).await.context("notify_state")?;
+        self.clear_unreported_states(&configs).await?;
+        self.announce_online().await?;
         log::info!(
-            "Wait {delay:?} for hass to settle on {} entity configs",
+            "Published {} retained Home Assistant entity configs",
             entities.len()
         );
-        tokio::time::sleep(delay).await;
-
-        // Mark as available
-        log::trace!("register_with_hass: mark as online");
-        self.publish(availability_topic(), "online")
-            .await
-            .context("online -> availability_topic")?;
-
-        // report initial state
-        log::trace!("register_with_hass: reporting state");
-        entities.notify_state(self).await.context("notify_state")?;
-
-        log::trace!("register_with_hass: done");
-
+        // Waiting requests covered by this generation become no-ops; requests
+        // arriving later retain a waiter, including across the final unlock.
+        self.completed.store(generation, Ordering::SeqCst);
         Ok(())
     }
 
-    pub async fn publish<T: AsRef<str> + std::fmt::Display, P: AsRef<[u8]> + std::fmt::Display>(
+    fn request_registration(&self, state: StateHandle) {
+        let client = self.clone();
+        tokio::spawn(async move {
+            for attempt in 0..3 {
+                if *client.stopping.lock().await {
+                    return;
+                }
+                match client.register_with_hass(&state).await {
+                    Ok(()) => return,
+                    Err(error) => log::error!(
+                        "Home Assistant discovery attempt {}: {error:#}",
+                        attempt + 1
+                    ),
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
+
+    pub fn stage_config<T: AsRef<str>, P: Serialize>(
+        &self,
+        topic: T,
+        payload: &P,
+    ) -> anyhow::Result<()> {
+        let batch = self
+            .config_batch
+            .as_ref()
+            .context("Discovery must use a complete registration batch")?;
+        let mut batch = batch.lock();
+        let payload = serde_json::to_value(payload)?;
+        if let Some(previous) = batch.insert(topic.as_ref().to_string(), payload.clone()) {
+            anyhow::ensure!(
+                previous == payload,
+                "Conflicting discovery configs for one entity"
+            );
+        }
+        Ok(())
+    }
+
+    async fn publish_retained<T: AsRef<str>, P: AsRef<[u8]>>(
         &self,
         topic: T,
         payload: P,
     ) -> anyhow::Result<()> {
-        log::trace!("{topic} -> {payload}");
-        self.client
-            .publish(topic, payload, QoS::AtMostOnce, false)
-            .await?;
+        self.publisher.publish(topic.as_ref(), payload).await
+    }
+
+    async fn clear_unreported_states(&self, configs: &Configs) -> anyhow::Result<()> {
+        let topics = self.discovery.lock().await.states(configs)?;
+        for topic in topics {
+            let report = self.report_for(&topic).await;
+            let reported = report.lock().await;
+            // A cold bridge must not revive another process's old light state if
+            // the device has not supplied any state in this process yet.
+            if !*reported {
+                self.publish_retained(topic, "").await?;
+            }
+        }
         Ok(())
     }
 
-    pub async fn publish_obj<T: AsRef<str> + std::fmt::Display, P: Serialize>(
+    async fn report_for(&self, topic: &str) -> Arc<Mutex<bool>> {
+        self.reported
+            .lock()
+            .await
+            .entry(topic.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(false)))
+            .clone()
+    }
+
+    async fn announce_online(&self) -> anyhow::Result<()> {
+        let stopping = self.stopping.lock().await;
+        if !*stopping {
+            self.publish_retained(availability_topic(), "online")
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn announce_starting(&self) -> anyhow::Result<()> {
+        let stopping = self.stopping.lock().await;
+        if !*stopping {
+            self.publish_retained(availability_topic(), "offline")
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) -> anyhow::Result<()> {
+        // Serialize with the final online announcement: no registration can undo offline.
+        let mut stopping = self.stopping.lock().await;
+        *stopping = true;
+        self.publish_retained(availability_topic(), "offline").await
+    }
+
+    pub async fn publish_state<
+        T: AsRef<str> + std::fmt::Display,
+        P: AsRef<[u8]> + std::fmt::Display,
+    >(
+        &self,
+        topic: T,
+        payload: P,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            state_topic(topic.as_ref()),
+            "Refusing to retain a command or foreign topic"
+        );
+        log::trace!("{topic} -> {payload}");
+        // Different devices do not wait on a global state-publication lock.
+        let report = self.report_for(topic.as_ref()).await;
+        let mut reported = report.lock().await;
+        self.publish_retained(topic.as_ref(), payload).await?;
+        *reported = true;
+        Ok(())
+    }
+
+    pub async fn publish_state_obj<T: AsRef<str> + std::fmt::Display, P: Serialize>(
         &self,
         topic: T,
         payload: P,
     ) -> anyhow::Result<()> {
         let payload = serde_json::to_string(&payload)?;
-        log::trace!("{topic} -> {payload}");
-        self.client
-            .publish(topic, payload, QoS::AtMostOnce, false)
-            .await?;
-        Ok(())
+        self.publish_state(topic, payload).await
     }
 
     pub async fn advise_hass_of_light_state(
@@ -487,15 +621,19 @@ async fn mqtt_homeassitant_status(
     Payload(status): Payload<String>,
     State(state): State<StateHandle>,
 ) -> anyhow::Result<()> {
+    if status != "online" {
+        log::debug!(
+            "Ignoring Home Assistant status {status:?}; bridge availability is independent"
+        );
+        return Ok(());
+    }
     let client = state
         .get_hass_client()
         .await
         .expect("hass client to be present");
 
-    log::info!("Home Assistant status changed: {status}, waiting {HASS_REGISTER_DELAY:?} before re-registering entities");
-    tokio::time::sleep(HASS_REGISTER_DELAY).await;
-
-    client.register_with_hass(&state).await?;
+    log::info!("Home Assistant is online; refreshing retained discovery and state");
+    client.request_registration(state);
 
     Ok(())
 }
@@ -505,10 +643,6 @@ async fn run_mqtt_loop(
     subscriber: Receiver<Event>,
     client: Client,
 ) -> anyhow::Result<()> {
-    // Give LAN disco a chance to get current state before
-    // we register with hass
-    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-
     async fn rebuild_router(
         client: &Client,
         state: &StateHandle,
@@ -569,20 +703,19 @@ async fn run_mqtt_loop(
             .route("gv2mqtt/:id/set-mode-scene", mqtt_set_mode_scene)
             .await?;
 
-        tokio::time::sleep(HASS_REGISTER_DELAY).await;
-        state
-            .get_hass_client()
-            .await
-            .expect("have hass client")
-            .register_with_hass(&state)
-            .await
-            .context("register_with_hass")?;
-
         Ok(Arc::new(router))
     }
 
     let mut router = rebuild_router(&client, &state).await?;
     let mut need_rebuild = false;
+    let initial_state = state.clone();
+    tokio::spawn(async move {
+        // Keep the LAN grace period outside the command dispatch loop.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if let Some(hass) = initial_state.get_hass_client().await {
+            hass.request_registration(initial_state);
+        }
+    });
 
     while let Ok(event) = subscriber.recv().await {
         match event {
@@ -602,7 +735,11 @@ async fn run_mqtt_loop(
             Event::Connected(status) => {
                 log::info!("MQTT connected with status={status}");
                 if need_rebuild {
+                    let hass = state.get_hass_client().await.expect("have hass client");
+                    hass.announce_starting().await?;
                     router = rebuild_router(&client, &state).await?;
+                    need_rebuild = false;
+                    hass.request_registration(state.clone());
                 }
             }
         }
@@ -629,7 +766,11 @@ pub async fn spawn_hass_integration(
     let mqtt_password = args.mqtt_password()?;
     let mqtt_port = args.mqtt_port()?;
 
-    client.set_last_will(availability_topic(), "offline", QoS::AtMostOnce, false)?;
+    configure_availability_will(&client)?;
+    let discovery = RetainedDiscovery::open(
+        manifest_path(&mqtt_host, mqtt_port, &args.hass_discovery_prefix)?,
+        args.hass_discovery_prefix.clone(),
+    )?;
 
     if mqtt_username.is_some() != mqtt_password.is_some() {
         log::error!(
@@ -669,17 +810,18 @@ pub async fn spawn_hass_integration(
 
     let subscriber = client.subscriber().expect("to own the subscriber");
 
-    state
-        .set_hass_client(HassClient {
-            client: client.clone(),
-        })
-        .await;
+    let hass = HassClient::new(client.clone(), discovery);
+    hass.announce_starting().await?;
+    state.set_hass_client(hass.clone()).await;
 
     let disco_prefix = args.hass_discovery_prefix.clone();
     state.set_hass_disco_prefix(disco_prefix).await;
 
     tokio::spawn(async move {
         let res = run_mqtt_loop(state, subscriber, client).await;
+        if let Err(error) = hass.shutdown().await {
+            log::warn!("Publishing offline after MQTT loop stopped: {error:#}");
+        }
         if let Err(err) = res {
             log::error!("run_mqtt_loop: {err:#}");
             log::error!("FATAL: hass integration will not function.");
@@ -693,6 +835,71 @@ pub async fn spawn_hass_integration(
     });
 
     Ok(())
+}
+
+pub async fn shutdown_signal() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result?,
+            _ = terminate.recv() => (),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await?;
+    Ok(())
+}
+
+pub(super) fn configure_availability_will(client: &Client) -> anyhow::Result<()> {
+    client.set_last_will(availability_topic(), "offline", QoS::AtLeastOnce, true)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn test_hass_client(client: Client, path: std::path::PathBuf) -> HassClient {
+    HassClient::new(
+        client,
+        RetainedDiscovery::open(path, "homeassistant".into()).unwrap(),
+    )
+}
+
+#[cfg(test)]
+pub(super) async fn test_announce_online(client: &HassClient) -> anyhow::Result<()> {
+    client.announce_online().await
+}
+
+#[cfg(test)]
+pub(super) async fn test_announce_starting(client: &HassClient) -> anyhow::Result<()> {
+    client.announce_starting().await
+}
+
+#[cfg(test)]
+pub(super) async fn test_clear_unreported(
+    client: &HassClient,
+    configs: &Configs,
+) -> anyhow::Result<()> {
+    client.clear_unreported_states(configs).await
+}
+
+#[cfg(test)]
+pub(super) async fn test_hold_registration(client: &HassClient) -> tokio::sync::MutexGuard<'_, ()> {
+    client.registration.lock().await
+}
+
+#[cfg(test)]
+pub(super) fn test_registration_requests(client: &HassClient) -> u64 {
+    client.requested.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(super) async fn test_run_loop(
+    state: StateHandle,
+    subscriber: Receiver<Event>,
+    client: Client,
+) -> anyhow::Result<()> {
+    run_mqtt_loop(state, subscriber, client).await
 }
 
 pub fn camel_case_to_space_separated(camel: &str) -> String {

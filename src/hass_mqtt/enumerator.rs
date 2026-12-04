@@ -72,6 +72,7 @@ async fn enumerate_scenes(state: &StateHandle, entities: &mut EntityList) -> any
             }
             Err(err) => {
                 log::warn!("Failed to parse one-clicks: {err:#}");
+                entities.mark_incomplete();
             }
         }
     }

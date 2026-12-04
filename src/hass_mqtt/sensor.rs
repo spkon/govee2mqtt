@@ -44,7 +44,7 @@ impl SensorConfig {
     }
 
     pub async fn notify_state(&self, client: &HassClient, value: &str) -> anyhow::Result<()> {
-        client.publish(&self.state_topic, value).await
+        client.publish_state(&self.state_topic, value).await
     }
 }
 
@@ -304,7 +304,7 @@ impl EntityInstance for DeviceStatusDiagnostic {
 
         self.sensor.notify_state(&client, &summary).await?;
         if let Some(topic) = &self.sensor.json_attributes_topic {
-            client.publish_obj(topic, attributes).await?;
+            client.publish_state_obj(topic, attributes).await?;
         }
         Ok(())
     }
